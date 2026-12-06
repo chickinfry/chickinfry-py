@@ -116,6 +116,9 @@ def _validate_url(dsn: str) -> None:
 class PostgresPort:
     """Lazily creates one connection and gives transaction callbacks a scoped DatabasePort."""
 
+    # asyncpg rejects bind counts above the signed 16-bit maximum.
+    max_bind_parameters = 32767
+
     def __init__(self, dsn: str) -> None:
         _validate_url(dsn)
         url = urlsplit(dsn)
@@ -264,6 +267,9 @@ class PostgresPort:
 
 
 class _TransactionPort:
+    supports_share_lock = True
+    max_bind_parameters = PostgresPort.max_bind_parameters
+
     def __init__(self, root: PostgresPort) -> None:
         self.root = root
         self.active = True

@@ -22,19 +22,19 @@
     },
     {
       "path": "conformance/driver/transport.py",
-      "sha256": "30da868b4ac8448499f91ce7c640f264fa417bba5ee7f555a4152ca496cd35ff"
+      "sha256": "abf68604804b96918b747dcbb6cfe404ff7ed50fe8097b99069c9e681519edba"
     },
     {
       "path": "pyproject.toml",
-      "sha256": "69dcdf5ff30845cffc845cd947ddb9ac642d592e3ed5734d2950f4d38db0c9d1"
+      "sha256": "cb89eb2b489819477e6f8d3ec182edf16f7bf5a6b42a5e63b7fd1e28a91b4599"
     },
     {
       "path": "requirements-dev.txt",
-      "sha256": "97bdd68be0c2deca6c3ad66f04684fc4c568e7987cdfb78008d2868862a6a63f"
+      "sha256": "1a0769e9952b9fd1468dbf15db4048c195173e3ab38a8a3dc674f74af0dbce0a"
     },
     {
       "path": "requirements.txt",
-      "sha256": "9f1055a88910c6cca4b4c2e993f9fc08ba9c9bb3eb054986b9b44f75eea4047b"
+      "sha256": "f7a11d069736248c34b230cdc362c436d1a7952ffd86da48d4af5e14e4453184"
     },
     {
       "path": "src/chickinfry/__init__.py",
@@ -42,7 +42,7 @@
     },
     {
       "path": "src/chickinfry/_auth_database.py",
-      "sha256": "9975460597789f8a94fa3e9f4e7ac0f3b99fda002cff8e16a7b2b095f75b4b20"
+      "sha256": "6c463d2225ba870d056fcbb2a87a0a7938bd339df8c14910ebbf41d3a014793c"
     },
     {
       "path": "src/chickinfry/_conformance.py",
@@ -50,7 +50,7 @@
     },
     {
       "path": "src/chickinfry/_device.py",
-      "sha256": "7d4a56049f322b0cadf94c3be21b43557409394a3e944853de1bcf48e18bbb2d"
+      "sha256": "832ea068c7e7c80349e8150787922e6e16402eb83c04a4a35181f14a7c495101"
     },
     {
       "path": "src/chickinfry/_device_windows.py",
@@ -61,12 +61,20 @@
       "sha256": "ca98e9b28cd97e6bec0d5745e87f1b85f6ac73523f3c22cb2d0bfca0f262191c"
     },
     {
+      "path": "src/chickinfry/_host.py",
+      "sha256": "1adde26c77016368fc056e1b2852e62d7a00fe9da0fd1f5ff1f7fb5ddf3d1586"
+    },
+    {
       "path": "src/chickinfry/_http_common.py",
-      "sha256": "af2abdf9303a56484a460a2a38f04ec26ff9c9e85058986b7814f40c95c57542"
+      "sha256": "c2aaf8122de75c1248924f4dba94f201326b13f6ccc5d0f0744fbcde6db3b4e2"
     },
     {
       "path": "src/chickinfry/_input.py",
       "sha256": "de2e324e1b6298dc0d5310c10be40f70d4474694b05c6db61a20506d9ae73bc0"
+    },
+    {
+      "path": "src/chickinfry/_offline.py",
+      "sha256": "221e8c65f2bd8797a9e9ad8a700ce06935011dd618e45a84a980aff10e20e91f"
     },
     {
       "path": "src/chickinfry/_origin.py",
@@ -82,19 +90,23 @@
     },
     {
       "path": "src/chickinfry/_request_state.py",
-      "sha256": "e0b7dc2d11a1b1a6a3596e4ef762deb33ccb8008fd658714c60cd1ed05c79ee0"
+      "sha256": "6df341dd8d966b03800cedfca2d17e52b792cc504facefe486566fd04f0666a5"
     },
     {
       "path": "src/chickinfry/_sync_http.py",
-      "sha256": "c27ef2be6ea515ad2577c214280929da92273ba65a2c77a13d43f9fd5e7a1613"
+      "sha256": "45663d3f9b47920082c76f9d203ace4dd49d738a10cf264f7bea4736b40c61de"
     },
     {
       "path": "src/chickinfry/_sync_network.py",
-      "sha256": "d9a040a70f35e631665f834b55d14a311aa181132212811d8b2385347890ab15"
+      "sha256": "238dcbfe06d6756f364721de91d25561c515e1bf7d814653d020211cb3190e83"
     },
     {
       "path": "src/chickinfry/_workerd.py",
-      "sha256": "8504d9287b5c0bb798a65e6c4d4b0e7a30f6a1f81cf213e356c0675cd8020180"
+      "sha256": "500beb1ee764bb3167d17ac5d8a474851d62600a5fd5c63a97c825937a1b09a1"
+    },
+    {
+      "path": "src/chickinfry/_write_queue.py",
+      "sha256": "c3706aa71f9261bb3b2b1fd3ce6ec608bccf620a37abb5360766a1b9bb3f372a"
     },
     {
       "path": "src/chickinfry/auth.py",
@@ -102,19 +114,19 @@
     },
     {
       "path": "src/chickinfry/errors.py",
-      "sha256": "5ebf35143283a4bf1e3300dd3796d09ddb0623b9b8c3f9d3b797e30c434270e7"
+      "sha256": "be2b24f907fff0c5b113661511a439e992f96bb0925de2d2dd8f7cf67756088e"
     },
     {
       "path": "src/chickinfry/http.py",
-      "sha256": "4e7755e525295f0c4cc1455d1db9b3246ffc65636a173fa1e7e02c52675024e3"
+      "sha256": "d863aa4b7589c95bccde91f10194ef626524811385dbd393e06e1dee93fae72e"
     },
     {
       "path": "src/chickinfry/orm.py",
-      "sha256": "699ba3c90e956db6ca6d9883be07536bb652d34824270cddf6a1571dad548103"
+      "sha256": "1d2dec97bb496c181822ad84019b85a64a9543b85d5623a551cb3dcc18ae73c5"
     },
     {
       "path": "src/chickinfry/postgres.py",
-      "sha256": "129ecae8136e185488d25af2f633167cfb0abafda3206c9e340f2d4a1416ff18"
+      "sha256": "19c316e8a0fa03d041557e16ef9e34102af6d389bb4c9dc533a2819cb453b1be"
     },
     {
       "path": "src/chickinfry/py.typed",
@@ -122,15 +134,15 @@
     },
     {
       "path": "src/chickinfry/realtime.py",
-      "sha256": "14751527ac156d33bfe072435216906dcb5f70be3bdbf6c479d109eee9874a53"
+      "sha256": "183e672b732140fb925ae97ad95e22947290058efc8407627e1dc45bf6bfc55d"
     },
     {
       "path": "src/chickinfry/server.py",
-      "sha256": "57922a260144e6b9775169a79cf54b6d7587480326bd21046f7775d5428fad18"
+      "sha256": "aa95205b3220f8ae27d7052bf4f4d532f8b5a8136127b98d83b58381be787553"
     },
     {
       "path": "src/chickinfry/session.py",
-      "sha256": "087ac3e7fea5b006b80073fff1256b333f608cb3da9bcea7e511b48fe27a5368"
+      "sha256": "41fb22f7b46fd3fb82806e49ff69cf458905f90f6de5cae0073916e3c9b6bdeb"
     },
     {
       "path": "src/chickinfry/signup.py",
@@ -141,12 +153,12 @@
       "sha256": "46ef50c9b61b88968a49c33293601a4656519582486089b7767f567cae384a5c"
     },
     {
-      "path": "wheelhouse/anyio-4.15.1-py3-none-any.whl",
-      "sha256": "6152fdbbf9a77fdec97731721bebf7c4c44f7c29b424b0065826173efc7ed101"
+      "path": "wheelhouse/anyio-4.16.0-py3-none-any.whl",
+      "sha256": "c66ae634e0b8228396b801741beb3294326d4b6102f7bba4041c0dfb58c29026"
     },
     {
-      "path": "wheelhouse/certifi-2026.10.23-py3-none-any.whl",
-      "sha256": "e9b54de76e530bb6cf0ccd036787103acb58fd42ba930ea8bf948ddbaa2f61d1"
+      "path": "wheelhouse/certifi-2026.11.20-py3-none-any.whl",
+      "sha256": "7422df25243767b9877031a2248cb14d09ddac9beee846f4cef3d5c9191d488f"
     },
     {
       "path": "wheelhouse/h11-0.16.0-py3-none-any.whl",
@@ -157,8 +169,8 @@
       "sha256": "2d400746a40668fc9dec9810239072b40b4484b640a8c38fd654a024c7a1bf55"
     },
     {
-      "path": "wheelhouse/httpx-0.28.1-py3-none-any.whl",
-      "sha256": "d909fcccc110f8c7faf814ca82a9a4d816bc5a6dbfea25d6591d6985b8ba59ad"
+      "path": "wheelhouse/httpx-0.29.0-py3-none-any.whl",
+      "sha256": "6734dcf742ced6e8018e45d3f9f7728975b6b3e1085a24f3e2c056069d858bd1"
     },
     {
       "path": "wheelhouse/idna-3.20-py3-none-any.whl",
@@ -169,8 +181,8 @@
       "sha256": "481caa481374e813c1b176ada14e97f1f67a4539ce9cfeb3f350d78d6370c2e8"
     },
     {
-      "path": "wheelhouse/websockets-16.0-py3-none-any.whl",
-      "sha256": "1637db62fad1dc833276dded54215f2c7fa46912301a24bd94d45d46a011ceec"
+      "path": "wheelhouse/websockets-17.4-py3-none-any.whl",
+      "sha256": "c6bd2c9781915592b209160d0f017d4c7c82ad53075e6b0c24d2a89299e7f9e9"
     }
   ],
   "requiredAuthSDK": true

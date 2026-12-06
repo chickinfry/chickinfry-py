@@ -167,6 +167,7 @@ class RealtimeSubscription:
         self._failure: ClientError | None = None
         self._loss_budgets = 0
         self._connections_started = 0
+        self._backoff = 0.5
 
     async def _start(self) -> "RealtimeSubscription":
         if self._probe:
@@ -370,6 +371,7 @@ class RealtimeSubscription:
                     if self._probe:
                         self._probe.point("recovered")
                 current.prepared = self._first_ready = True
+                self._backoff = 0.5
                 if self._deadline is not None:
                     self._deadline.cancel()
                     self._deadline = None
@@ -418,7 +420,6 @@ class RealtimeSubscription:
             self._stop(error)
 
     async def _run(self) -> None:
-        backoff = 0.5
         while self._active:
             try:
                 value = await self._transport.invoke("realtime.ticket", {})
@@ -470,7 +471,6 @@ class RealtimeSubscription:
                             ),
                             subscription=self._id,
                         ):
-                            backoff = 0.5
                             async for message in socket:
                                 if isinstance(message, str) and self._probe:
                                     await self._probe.dispatch(
@@ -490,8 +490,8 @@ class RealtimeSubscription:
                         self._arm_budget()
                         self._changed.set()
             if self._active:
-                await asyncio.sleep(backoff)
-                backoff = min(backoff * 2, 5)
+                await asyncio.sleep(self._backoff)
+                self._backoff = min(self._backoff * 2, 5)
 
     async def _renew(self, transport: _Authenticated) -> None:
         store = transport._store

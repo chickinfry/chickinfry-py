@@ -1,20 +1,32 @@
 """Private device bridge; generated wiring supplies trusted ownership context."""
 
+import asyncio
+import errno
 import json
 import os
+import re
 import stat
 import sys
 import threading
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from hashlib import sha256
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, ParamSpec, TypeVar, cast
 from uuid import uuid4
 
+from ._http_common import _json_value, _object, _reject_constant
+from ._offline import (
+    ReadMetadata,
+    _cache_fields,
+    _CacheTicket,
+    _offline_storage_error,
+    _ReadCall,
+)
 from .errors import ClientError, _local_error, _storage_error
 from .session import (
     MemoryStore,
@@ -22,17 +34,15 @@ from .session import (
     _commit_device_refresh,
     _Failure,
     _read_credentials,
+    _SessionStore,
     _validate,
 )
 
-
-def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
-    result: dict[str, object] = {}
-    for key, value in pairs:
-        if key in result:
-            raise ValueError
-        result[key] = value
-    return result
+_P = ParamSpec("_P")
+_T = TypeVar("_T")
+_device_worker: ContextVar["tuple[_DeviceStore, asyncio.AbstractEventLoop] | None"] = (
+    ContextVar("_device_worker", default=None)
+)
 
 
 class _Attempt(dict[str, object]):
@@ -45,6 +55,8 @@ class _Attempt(dict[str, object]):
 _HOST = sys.platform
 _VERSION = 1
 _MAX_BYTES = 8 * 1024
+_MAX_CACHE_BYTES = 2 * 1024 * 1024
+_CAPACITY_ERRORS = {errno.ENOSPC, getattr(errno, "EDQUOT", 122)}
 _MAX_ATTEMPTS = 3
 _MAX_ID = 36
 _MAX_EMAIL = 320
@@ -331,6 +343,7 @@ class _Record:
     raw: bytes | None
     directory: int | None = None
     lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
+    user_id: str | None = None
 
 
 class _DeviceSessionStore(MemoryStore):
@@ -419,6 +432,27 @@ class _DeviceStore(_DeviceSessionStore):
         self._memory_success = False
         self._auth_high_water = 0
 
+    def _check_loop(self) -> None:
+        worker = _device_worker.get()
+        if worker is not None and worker[0] is self and worker[1] is self._loop:
+            return
+        super()._check_loop()
+
+    async def _async_call(
+        self, call: Callable[_P, _T], /, *args: _P.args, **kwargs: _P.kwargs
+    ) -> _T:
+        self._check_loop()
+        loop = asyncio.get_running_loop()
+
+        def run() -> _T:
+            worker = _device_worker.set((self, loop))
+            try:
+                return call(*args, **kwargs)
+            finally:
+                _device_worker.reset(worker)
+
+        return await asyncio.to_thread(run)
+
     @contextmanager
     def _transaction(self, *, block_on_failure: bool = False) -> Iterator[_Record]:
         if self._storage_blocked:
@@ -461,7 +495,7 @@ class _DeviceStore(_DeviceSessionStore):
         except Exception as error:
             reason = (
                 "resource_exhausted"
-                if isinstance(error, OSError) and error.errno in (28, 122)
+                if isinstance(error, OSError) and error.errno in _CAPACITY_ERRORS
                 else "failed_precondition"
             )
             failure = _storage_error(reason)
@@ -476,7 +510,298 @@ class _DeviceStore(_DeviceSessionStore):
                 self._storage_blocked = True
             raise failure from None
 
+    def _cache_ticket(
+        self, session: SessionCredentials | None, stable: bool
+    ) -> _CacheTicket | None:
+        if (
+            self._memory_record is not None
+            or self._volatile
+            or not stable
+            or session is None
+        ):
+            return None
+        return (self._auth_generation, session.user_id, session.session_id)
+
+    def _write_ticket(self) -> _CacheTicket:
+        try:
+            with self._locked():
+                if self._memory_record is not None:
+                    raise ClientError("unimplemented")
+                snapshot = self.credentials()
+                ticket = self._cache_ticket(snapshot, not self._peer_blocked)
+                if ticket is None:
+                    raise ClientError("unauthenticated")
+                return ticket
+        except ClientError as error:
+            if error._storage_failure:
+                raise _offline_storage_error(error) from None
+            raise
+
+    def _check_write_session(
+        self, state: dict[str, object], ticket: _CacheTicket
+    ) -> SessionCredentials:
+        generation, user_id, session_id = ticket
+        session = state["session"]
+        if (
+            self._volatile
+            or self._peer_blocked
+            or state["auth_generation"] != generation
+            or not isinstance(session, dict)
+            or session.get("user_id") != user_id
+            or session.get("session_id") != session_id
+            or state["refresh_unknown"]
+            or state["auth_unknown"]
+        ):
+            raise ClientError("unauthenticated")
+        credentials = _read_credentials(session)
+        if _time(credentials.refresh_expires_at) <= _time(
+            datetime.now(timezone.utc).isoformat()
+        ):
+            raise ClientError("unauthenticated")
+        return credentials
+
+    def _write_credentials(self, ticket: _CacheTicket) -> SessionCredentials:
+        try:
+            with self._locked(), self._transaction() as record:
+                return self._check_write_session(self._read(record), ticket)
+        except ClientError as error:
+            if error._storage_failure:
+                raise _offline_storage_error(error) from None
+            raise
+
+    def _write_path(self, user_id: str) -> Path:
+        assert self._path is not None
+        digest = sha256(user_id.encode("utf-8", "surrogatepass")).hexdigest()
+        return self._path.with_suffix(".writes." + digest)
+
+    def _purge_write_queue(self, user_id: str, record: _Record) -> None:
+        path = self._write_path(user_id)
+        self._delete_offline_file(path, record)
+        prefix = "." + path.name + "."
+        directory = path.parent if record.directory is None else record.directory
+        for name in os.listdir(directory):
+            if name.startswith(prefix) and re.fullmatch(
+                r"[0-9a-f]{32}\.tmp", name[len(prefix) :]
+            ):
+                self._delete_offline_file(path.with_name(name), record)
+
+    @contextmanager
+    def _write_transaction(
+        self, ticket: _CacheTicket, limit: int, *, settling_rejection: bool = False
+    ) -> Iterator[tuple[bytes | None, Callable[[bytes], None]]]:
+        try:
+            with self._locked(), self._transaction() as record:
+                state = self._read(record)
+                if settling_rejection:
+                    owner = record.user_id or state.get("retained_write_user")
+                    if (
+                        self._volatile
+                        or owner != ticket[1]
+                        or state.get("discarded_write_user") == ticket[1]
+                    ):
+                        raise ClientError("unauthenticated")
+                else:
+                    self._check_write_session(state, ticket)
+                path = self._write_path(ticket[1])
+                try:
+                    descriptor = _open_private(path, directory=record.directory)
+                except FileNotFoundError:
+                    raw = None
+                else:
+                    with os.fdopen(descriptor, "rb") as stream:
+                        raw = stream.read(limit + 1)
+                    if len(raw) > limit:
+                        raise _storage_error("data_loss")
+
+                def write(data: bytes) -> None:
+                    _atomic_write(path, data, directory=record.directory)
+
+                yield raw, write
+        except ClientError as error:
+            if error._storage_failure:
+                raise _offline_storage_error(error) from None
+            raise
+
+    def _cache_result(
+        self,
+        ticket: _CacheTicket,
+        operation: str,
+        body: bytes,
+        read: _ReadCall,
+        *,
+        result: object = None,
+        from_cache: bool = False,
+    ) -> object:
+        assert read.fields is not None
+        generation, user, session_id = ticket
+        key = sha256(
+            json.dumps(
+                [operation, read.revision, _json_value(body)],
+                sort_keys=True,
+                separators=(",", ":"),
+            ).encode()
+        ).hexdigest()
+        owner = sha256(json.dumps(ticket, separators=(",", ":")).encode()).hexdigest()
+        try:
+            with self._locked(), self._transaction() as record:
+                state = self._read(record)
+                credentials = state["session"]
+                if (
+                    self._volatile
+                    or self._peer_blocked
+                    or not isinstance(credentials, dict)
+                    or state["auth_generation"] != generation
+                    or credentials.get("user_id") != user
+                    or credentials.get("session_id") != session_id
+                    or state["refresh_unknown"]
+                    or state["auth_unknown"]
+                ):
+                    raise ClientError("unauthenticated")
+                assert self._path is not None
+                path = self._path.with_suffix(".reads")
+                now = datetime.now(timezone.utc)
+                current = _time(now.isoformat())
+                stored_at = now.isoformat(timespec="milliseconds").replace(
+                    "+00:00", "Z"
+                )
+                output = (
+                    None
+                    if from_cache
+                    else read.decode(result, ReadMetadata(stored_at=stored_at))
+                )
+                observed, entries = self._read_cache(path, record.directory, owner)
+                if from_cache:
+                    expires_at = _time(_read_credentials(credentials).expires_at)
+                    expired = current < observed or expires_at <= max(current, observed)
+                    if not expired and key in entries:
+                        entry = entries[key]
+                        try:
+                            if not isinstance(entry, dict) or not isinstance(
+                                entry.get("stored_at"), str
+                            ):
+                                raise ValueError
+                            _time(entry["stored_at"])
+                            output = read.decode(
+                                entry["wire"],
+                                ReadMetadata(
+                                    from_cache=True, stored_at=entry["stored_at"]
+                                ),
+                            )
+                        except (ClientError, KeyError, ValueError, OverflowError):
+                            raise _storage_error("data_loss") from None
+                else:
+                    entries.pop(key, None)
+                    entries[key] = {
+                        "stored_at": stored_at,
+                        "wire": _cache_fields(result, read.fields),
+                    }
+                if not from_cache or current > observed:
+                    self._write_cache(
+                        path, record.directory, owner, max(current, observed), entries
+                    )
+                if from_cache:
+                    if expired:
+                        raise ClientError("unauthenticated")
+                    if key not in entries:
+                        raise ClientError("offline_cache_miss")
+                return output
+        except ClientError as error:
+            if error._storage_failure:
+                raise _offline_storage_error(error) from None
+            raise
+
+    @staticmethod
+    def _read_cache(
+        path: Path, directory: int | None, owner: str
+    ) -> tuple[int, dict[str, object]]:
+        try:
+            descriptor = _open_private(path, directory=directory)
+        except FileNotFoundError:
+            return 0, {}
+        with os.fdopen(descriptor, "rb") as stream:
+            raw = stream.read(_MAX_CACHE_BYTES + 1)
+        try:
+            if len(raw) > _MAX_CACHE_BYTES:
+                raise ValueError
+            value: object = json.loads(
+                raw.decode("utf-8"),
+                object_pairs_hook=_object,
+                parse_constant=_reject_constant,
+            )
+            if (
+                not isinstance(value, dict)
+                or type(value.get("version")) is not int
+                or value["version"] < 1
+                or not isinstance(value.get("owner"), str)
+                or type(value.get("observed")) is not int
+                or not 0 <= value["observed"] <= _MAX_INT
+                or not isinstance(value.get("entries"), dict)
+            ):
+                raise ValueError
+        except (ValueError, RecursionError):
+            raise _storage_error("data_loss") from None
+        if value["version"] != 1:
+            raise _storage_error("unimplemented")
+        if value["owner"] != owner:
+            return 0, {}
+        return value["observed"], value["entries"]
+
+    @staticmethod
+    def _write_cache(
+        path: Path,
+        directory: int | None,
+        owner: str,
+        observed: int,
+        entries: dict[str, object],
+    ) -> None:
+        state = {"version": 1, "owner": owner, "observed": observed, "entries": entries}
+        encoder = json.JSONEncoder(
+            ensure_ascii=False, allow_nan=False, separators=(",", ":")
+        )
+        try:
+            raw = encoder.encode(state).encode("utf-8", "backslashreplace")
+            if len(raw) > _MAX_CACHE_BYTES:
+                size = len(raw)
+                # SHA-256 keys are ASCII; each removed entry has a trailing comma.
+                for key in tuple(entries)[:-1]:
+                    size -= (
+                        len(
+                            encoder.encode(entries.pop(key)).encode(
+                                "utf-8", "backslashreplace"
+                            )
+                        )
+                        + len(key)
+                        + 4
+                    )
+                    if size <= _MAX_CACHE_BYTES:
+                        break
+                raw = encoder.encode(state).encode("utf-8", "backslashreplace")
+        except (ValueError, RecursionError):
+            raise _storage_error("data_loss") from None
+        if len(raw) > _MAX_CACHE_BYTES:
+            raise _storage_error("resource_exhausted")
+        _atomic_write(path, raw, directory=directory)
+
+    def _purge_read_cache(self, record: _Record) -> None:
+        if self._memory_record is not None:
+            return
+        assert self._path is not None
+        path = self._path.with_suffix(".reads")
+        self._delete_offline_file(path, record)
+
+    @staticmethod
+    def _delete_offline_file(path: Path, record: _Record) -> None:
+        try:
+            os.unlink(
+                path if record.directory is None else path.name, dir_fd=record.directory
+            )
+        except FileNotFoundError:
+            return
+        if record.directory is not None:
+            os.fsync(record.directory)
+
     def _read(self, record: _Record) -> dict[str, object]:
+        record.user_id = None
         if record.raw is None:
             return {
                 "version": 1,
@@ -506,8 +831,16 @@ class _DeviceStore(_DeviceSessionStore):
             state.setdefault("auth_unknown", False)
             state.setdefault("refresh_request", None)
             state.setdefault("auth_request", None)
+            owners = {"discarded_write_user", "retained_write_user"}.intersection(state)
+            if len(owners) > 1 or any(
+                not isinstance(owner, str)
+                or not 0 < len(owner) <= _MAX_ID
+                or state.get("session") is not None
+                for owner in (state[key] for key in owners)
+            ):
+                raise ValueError
             if (
-                set(state)
+                set(state) - owners
                 != {
                     "version",
                     "scope",
@@ -553,7 +886,9 @@ class _DeviceStore(_DeviceSessionStore):
                     "session_id",
                 }:
                     raise ValueError
-                _native(_read_credentials(state["session"]))
+                credentials = _read_credentials(state["session"])
+                _native(credentials)
+                record.user_id = credentials.user_id
             if len(cast(dict[str, object], state["attempts"])) > _MAX_ATTEMPTS:
                 raise ValueError
             for screen, attempt in cast(dict[str, object], state["attempts"]).items():
@@ -567,6 +902,17 @@ class _DeviceStore(_DeviceSessionStore):
         raise _storage_error("data_loss")
 
     def _write(self, record: _Record, state: dict[str, object]) -> None:
+        session = state["session"]
+        user_id = cast(str, session["user_id"]) if isinstance(session, dict) else None
+        discarded_user = state.get("discarded_write_user")
+        if self._memory_record is None:
+            if user_id is not None:
+                if isinstance(discarded_user, str):
+                    self._purge_write_queue(discarded_user, record)
+                    del state["discarded_write_user"]
+                state.pop("retained_write_user", None)
+            elif record.user_id is not None and discarded_user is None:
+                state["retained_write_user"] = record.user_id
         raw = json.dumps(
             state, ensure_ascii=True, separators=(",", ":"), allow_nan=False
         ).encode("utf-8")
@@ -575,10 +921,23 @@ class _DeviceStore(_DeviceSessionStore):
             for key in ("generation", "auth_generation")
         ):
             raise _storage_error("resource_exhausted")
+        scope_changed = user_id != record.user_id
         if self._memory_record is None:
             assert self._path is not None
+            # Remove another account's cache before installing the new session.
+            if scope_changed and user_id is not None:
+                self._purge_read_cache(record)
             _atomic_write(self._path, raw, directory=record.directory)
         record.raw = raw
+        record.user_id = user_id
+        # The cleared session fences peer processes even if deleting cache data fails.
+        if user_id is None:
+            try:
+                if scope_changed:
+                    self._purge_read_cache(record)
+            finally:
+                if isinstance(discarded_user, str):
+                    self._purge_write_queue(discarded_user, record)
 
     def _load(self, state: dict[str, object]) -> None:
         generation = cast(int, state["generation"])
@@ -904,10 +1263,37 @@ class _DeviceStore(_DeviceSessionStore):
             self._condition.notify_all()
 
     def clear(self, expected: SessionCredentials) -> None:
+        self._clear_session(expected)
+
+    def _discard_retained_writes(self) -> None:
+        try:
+            with self._locked(), self._transaction(block_on_failure=True) as record:
+                state = self._read(record)
+                if state["session"] is not None:
+                    return
+                discarded = state.get("discarded_write_user")
+                if isinstance(discarded, str):
+                    self._purge_write_queue(discarded, record)
+                    return
+                owner = state.pop("retained_write_user", None)
+                if isinstance(owner, str):
+                    state["discarded_write_user"] = owner
+                    state["generation"] = cast(int, state["generation"]) + 1
+                    self._write(record, state)
+                    self._load(state)
+        except ClientError as error:
+            if error._storage_failure:
+                raise _offline_storage_error(error) from None
+            raise
+
+    def _clear_session(
+        self, expected: SessionCredentials, *, logout: bool = False
+    ) -> SessionCredentials | None:
+        refresh = None
         with self._locked():
             self._check_loop()
             if expected is not self._credentials:
-                return
+                return None
             auth_generation = (
                 self._persisted_auth_generation
                 if self._volatile
@@ -916,10 +1302,34 @@ class _DeviceStore(_DeviceSessionStore):
             session = self._persisted_session if self._volatile else asdict(expected)
             with self._transaction(block_on_failure=True) as record:
                 state = self._read(record)
-                if (
-                    state["auth_generation"] == auth_generation
-                    and state["session"] == session
-                ):
+                current = state["session"]
+                same_session = current == session or (
+                    logout
+                    and isinstance(session, dict)
+                    and isinstance(current, dict)
+                    and (current.get("user_id"), current.get("session_id"))
+                    == (
+                        session.get("user_id"),
+                        session.get("session_id"),
+                    )
+                )
+                if state["auth_generation"] == auth_generation and same_session:
+                    # Claim only credentials that no peer has begun rotating.
+                    if (
+                        logout
+                        and not self._volatile
+                        and not state["refresh_unknown"]
+                        and not state["auth_unknown"]
+                    ):
+                        current_credentials = _read_credentials(current)
+                        if (
+                            current_credentials.user_id,
+                            current_credentials.session_id,
+                        ) == (expected.user_id, expected.session_id):
+                            refresh = current_credentials
+                    if logout and self._memory_record is None:
+                        # Fence the queue across processes even when deletion fails.
+                        state["discarded_write_user"] = expected.user_id
                     state.update(
                         session=None,
                         attempts={},
@@ -939,6 +1349,7 @@ class _DeviceStore(_DeviceSessionStore):
                 self._load(state)
                 self._condition.notify_all()
                 self._memory_success = False
+        return refresh
 
     @staticmethod
     def _validate_attempt(screen_id: str, value: object) -> _Attempt:
@@ -1365,6 +1776,64 @@ class _DeviceStore(_DeviceSessionStore):
         ):
             self.clear(snapshot)
         # All other outcomes retain the durable consumption-unknown marker.
+
+
+@dataclass(frozen=True, slots=True, repr=False)
+class _RequestRegistration:
+    snapshot: SessionCredentials | None
+    generation: int
+    refresh_allowed: bool
+    ticket: _CacheTicket | None
+    logout_refresh: SessionCredentials | None
+    logout_failure: ClientError | None
+
+
+def _register_request(
+    store: _SessionStore,
+    device: _DeviceStore | None,
+    offline: _ReadCall | None,
+    public: bool,
+    logout: bool,
+    deadline: float,
+) -> _RequestRegistration:
+    with store._locked(deadline):
+        reads = (
+            offline is not None and offline.fields is not None and device is not None
+        )
+        try:
+            snapshot, generation = store._register(deadline, allow_empty=public)
+        except ClientError as error:
+            if logout and device is not None and error.code == "unauthenticated":
+                device._discard_retained_writes()
+            if reads and error._storage_failure:
+                raise _offline_storage_error(error) from None
+            raise
+        refresh_allowed = store._blocked_generation != generation
+        ticket = (
+            device._cache_ticket(snapshot, refresh_allowed)
+            if reads and device is not None
+            else None
+        )
+        logout_failure = None
+        logout_refresh = None
+        if logout and device is not None:
+            try:
+                if snapshot is not None:
+                    logout_refresh = device._clear_session(snapshot, logout=True)
+                else:
+                    device._discard_retained_writes()
+            except ClientError as error:
+                logout_failure = (
+                    _offline_storage_error(error) if error._storage_failure else error
+                )
+        return _RequestRegistration(
+            snapshot,
+            generation,
+            refresh_allowed,
+            ticket,
+            logout_refresh,
+            logout_failure,
+        )
 
 
 def _persist_settings(persist: bool | Mapping[str, object]) -> bool | dict[str, Path]:

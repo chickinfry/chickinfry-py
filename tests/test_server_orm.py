@@ -1,9 +1,13 @@
 import asyncio
+import json
 from collections.abc import Mapping
 from dataclasses import FrozenInstanceError, replace
+from types import SimpleNamespace
+from uuid import UUID
 
 import pytest
 
+from chickinfry._host import _HostPort, _HostRequest, _request
 from chickinfry.orm import (
     Column,
     Database,
@@ -15,6 +19,7 @@ from chickinfry.orm import (
     and_,
     not_,
     or_,
+    quote_identifier,
 )
 from chickinfry.postgres import CommitOutcomeUnknown, PostgresPort
 from chickinfry.server import OperationError
@@ -330,6 +335,126 @@ async def test_upsert_handles_excluded_table(db: Harness) -> None:
     changed = await repo.upsert({"id": row.id, "label": "after"})
     assert changed.id == row.id and changed.label == "after"
     assert changed.note == "default" and await repo.find_many() == [changed]
+
+
+async def test_count_and_insert_many(db: Harness) -> None:
+    unsent = db.port()
+    repo = records(unsent)
+    await repo.insert_many([])
+    invalid: tuple[list[dict[str, object]], ...] = (
+        [{"label": "ok"}, {"label": None}],
+        [{"label": "ok"}, {"rank": 1}],
+        [{"label": "ok"}, {"label": "ok", "extra": 1}],
+    )
+    for batch in invalid:
+        with pytest.raises(ValueError):
+            await repo.insert_many(batch)
+    with pytest.raises(ValueError, match="database parameter limit"):
+        await repo.insert_many([{"label": "bound"}] * 32768)
+    assert unsent._connection is None
+
+    repo = records(db.port())
+    assert await repo.count() == 0
+    await repo.insert_many(
+        [{"label": "first"}, {"label": "second", "note": None, "rank": 2}]
+    )
+    rows = {row.label: row for row in await repo.find_many()}
+    assert (rows["first"].note, rows["first"].rank) == ("default", 0)
+    assert (rows["second"].note, rows["second"].rank) == (None, 2)
+    assert await repo.count() == 2
+    assert await repo.count(NOTE.is_null()) == 1
+    assert await repo.count(LABEL.eq("missing")) == 0
+
+
+async def test_insert_many_transaction_parameter_limit(db: Harness) -> None:
+    port = db.port()
+
+    async def insert_at_limit(tx: DatabasePort) -> None:
+        repo = records(tx)
+        await repo.insert_many([{"label": "bound"}] * 32767)
+        with pytest.raises(ValueError, match="database parameter limit"):
+            await repo.insert_many([{"label": "excess"}] * 32768)
+
+    await port.transaction(insert_at_limit)
+    assert await records(port).count() == 32767
+
+
+async def test_share_lock_only_in_transactions(db: Harness) -> None:
+    port = db.port()
+    repo = records(port)
+    for lock in ("share", "update"):
+        with pytest.raises(ValueError):
+            await repo.find_many(lock=lock)  # type: ignore[arg-type]
+    assert port._connection is None
+    row = await repo.insert({"label": "locked"})
+    other = db.port()
+    attempted = False
+
+    async def hold(tx: DatabasePort) -> None:
+        nonlocal attempted
+        scoped = records(tx)
+        with pytest.raises(ValueError):
+            await scoped.find_many(lock="update")  # type: ignore[arg-type]
+        assert await scoped.find_by_id({"id": row.id}, lock="share") == row
+        assert await scoped.find_many(where=LABEL.eq("locked"), lock="share") == [row]
+        with pytest.raises(Exception) as blocked:
+            await other.query(
+                f"select id from {quote_identifier(RECORDS.name)} where id = $1 for update nowait",
+                [UUID(row.id)],
+            )
+        assert getattr(blocked.value, "sqlstate", None) == "55P03"
+        attempted = True
+
+    await port.transaction(hold)
+    assert attempted
+
+
+@pytest.mark.parametrize(
+    "replies, supported",
+    [
+        ([{"lease": 7, "supportsShareLock": True}], True),
+        ([{"lease": 7}], False),
+        ([{"error": "invalid_host_call"}, {"lease": 7}], False),
+    ],
+)
+async def test_host_begin_negotiates_share_lock(
+    replies: list[dict[str, object]], supported: bool
+) -> None:
+    queue = iter(replies)
+    frames: list[dict[str, object]] = []
+
+    async def send(payload: bytes) -> bytes:
+        frame = json.loads(payload)
+        frames.append(frame)
+        reply = (
+            next(queue)
+            if frame["op"] == "begin"
+            else ({"rows": []} if frame["op"] == "exec" else {})
+        )
+        return json.dumps(reply).encode()
+
+    state = _request.set(_HostRequest(SimpleNamespace(db=send), 4, lambda _: None))
+    try:
+        port = _HostPort()
+
+        async def locked(tx: DatabasePort) -> None:
+            await records(tx).find_by_id(
+                {"id": "11111111-1111-4111-8111-111111111111"}, lock="share"
+            )
+
+        if supported:
+            await port.transaction(locked)
+            assert str(frames[1]["sql"]).endswith(" for share")
+        else:
+            with pytest.raises(ValueError, match="shared read locks"):
+                await port.transaction(locked)
+            assert all(frame["op"] != "exec" for frame in frames)
+
+        begins = [frame for frame in frames if frame["op"] == "begin"]
+        assert begins[0] == {"rid": 4, "op": "begin", "includeCapabilities": True}
+        assert begins[1:] == [{"rid": 4, "op": "begin"}] * (len(replies) - 1)
+    finally:
+        _request.reset(state)
 
 
 @pytest.mark.parametrize("rank, amount", [(2147483647, 1), (-2147483648, -1)])

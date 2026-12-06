@@ -60,7 +60,7 @@ class Bridge:
         self.finished.append((rid, cancel))
 
 
-class WorkerdPortTests(unittest.IsolatedAsyncioTestCase):
+class HostPortTests(unittest.IsolatedAsyncioTestCase):
     async def test_cancel_stops_host_before_releasing_active_hook_callback(
         self,
     ) -> None:

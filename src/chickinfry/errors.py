@@ -16,6 +16,9 @@ _MESSAGES = {
     "permission_denied": "The session is not authorized for this channel; check the channel permission before subscribing again.",
     "unknown": "The client failed for an unknown reason; check the client's configuration and the server's state before making another call.",
     "unauthenticated": "The request has no eligible session; use an active session for this operation.",
+    "offline_cache_miss": "No cached result exists for this operation and input; reconnect to fetch it.",
+    "offline_unavailable": "This operation is unavailable offline; reconnect before trying again.",
+    "offline_storage_error": "Could not use device storage for this operation; use the reported reason to check the storage location.",
     "operation_failed": "The operation failed; check the error code and HTTP status, then resolve the reported problem before making another call.",
 }
 _CODES = frozenset(_MESSAGES) - {"operation_failed"}
@@ -56,6 +59,8 @@ _STORAGE_REASONS = {
 
 class ClientError(Exception):
     """A local failure with a common code and optional received HTTP status."""
+
+    _connection_lost = False
 
     def __init__(self, code: str, status: int | None = None) -> None:
         self.code = code if code in _CODES else "unknown"

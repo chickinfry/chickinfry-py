@@ -1,17 +1,24 @@
 import threading
 from contextvars import ContextVar
 
+from ._offline import _connection_lost
+
 
 class _RequestState:
     def __init__(self) -> None:
         self._lock = threading.Lock()
         self._sending = False
         self._finished = False
+        self.connection_lost = False
 
     def trace(self, event: str, info: dict[str, object]) -> None:
         if event.endswith(".send_request_headers.started"):
             with self._lock:
                 self._sending = True
+        elif event.endswith(".failed"):
+            error = info.get("exception")
+            if isinstance(error, BaseException) and _connection_lost(error):
+                self.connection_lost = True
 
     async def atrace(self, event: str, info: dict[str, object]) -> None:
         self.trace(event, info)

@@ -7,7 +7,7 @@ from http.cookiejar import CookieJar
 from typing import TYPE_CHECKING, Protocol, Self, cast
 
 from ._conformance import _HookError, _Observation, _observer
-from ._device import _device_store, _DeviceStore, _persist_settings
+from ._device import _device_store, _DeviceStore, _persist_settings, _register_request
 from ._http_common import (
     _HEADERS,
     _Body,
@@ -18,14 +18,21 @@ from ._http_common import (
     _serialize,
     _timeout,
 )
+from ._offline import (
+    ReadMetadata,
+    _CacheTicket,
+    _ReadCall,
+)
 from ._origin import canonical_origin
 from ._request_logs import _request_logs
 from ._request_state import _RequestState, _state
+from ._write_queue import _MEDIA_TYPE, _Delivery, _write_response, _WriteRejection
 from .errors import ClientError, OperationError, _local_error
 from .session import (
     SessionCredentials,
     _Failure,
     _finish_auth,
+    _logout_access_token,
     _read_credentials,
     _refresh_candidate,
     _SessionStore,
@@ -161,6 +168,8 @@ class HttpTransport:
         store: _SessionStore | None,
         *,
         public: bool = False,
+        offline: _ReadCall | None = None,
+        write: _Delivery | None = None,
     ) -> object:
         observation = _observer.get()
         if observation is not None:
@@ -171,19 +180,51 @@ class HttpTransport:
         with self._locked(deadline):
             pass
         _operation(operation)
-        body = _serialize(payload)
+        body = write.payload if write is not None else _serialize(payload)
+        attempt = (
+            self._attempt
+            if write is None
+            else functools.partial(self._attempt, write=write)
+        )
         _check_deadline(deadline)
         snapshot: SessionCredentials | None = None
         generation = 0
         refresh_allowed = True
+        device = store if isinstance(store, _DeviceStore) else None
+        ticket: _CacheTicket | None = None
+        logout = (
+            device is not None
+            and device._memory_record is None
+            and operation == "auth.logout"
+        )
+        logout_failure: ClientError | None = None
+        logout_refresh: SessionCredentials | None = None
         if store is not None:
-            with store._locked(deadline):
-                snapshot, generation = store._register(deadline, allow_empty=public)
-                refresh_allowed = store._blocked_generation != generation
+            registration = _register_request(
+                store, device, offline, public, logout, deadline
+            )
+            snapshot = registration.snapshot
+            generation = registration.generation
+            refresh_allowed = registration.refresh_allowed
+            ticket = registration.ticket
+            logout_refresh = registration.logout_refresh
+            logout_failure = registration.logout_failure
             token = snapshot.access_token if snapshot is not None else None
         try:
+            if write is not None:
+                assert device is not None and snapshot is not None
+                current = device._write_credentials(write.ticket)
+                if write.access_expired(current):
+                    if not refresh_allowed:
+                        raise ClientError("unauthenticated")
+                    self._refresh(device, snapshot, generation, deadline)
+                    refresh_allowed = False
+                    current = device._write_credentials(write.ticket)
+                    if write.access_expired(current):
+                        raise ClientError("unauthenticated")
+                token = current.access_token
             try:
-                result = self._attempt(
+                result = attempt(
                     operation,
                     body,
                     None if operation == "auth.refresh" else token,
@@ -194,20 +235,79 @@ class HttpTransport:
                     store is None
                     or snapshot is None
                     or not refresh_allowed
+                    or (write is not None and not isinstance(failure, _WriteRejection))
                     or not _refresh_candidate(operation, failure)
                 ):
                     raise
+                if write is not None:
+                    assert isinstance(failure, _WriteRejection)
+                    write.before_auth_refresh(failure)
                 if observation is not None:
                     observation.arrive("both-originals-rejected", {"httpStatus": 401})
-                self._refresh(store, snapshot, generation, deadline)
-                with store._locked(deadline):
-                    latest = store._new_credentials(generation)
-                if latest is None:
-                    raise failure
-                result = self._attempt(operation, body, latest.access_token, deadline)
+                if logout:
+                    if logout_refresh is None:
+                        raise
+                    refreshed = self._attempt(
+                        "auth.refresh",
+                        _serialize({"refresh_token": logout_refresh.refresh_token}),
+                        None,
+                        deadline,
+                        credentials=True,
+                    )
+                    retry_token = _logout_access_token(logout_refresh, refreshed)
+                else:
+                    self._refresh(store, snapshot, generation, deadline)
+                    with store._locked(deadline):
+                        latest = store._new_credentials(generation)
+                    if latest is None:
+                        raise
+                    retry_token = latest.access_token
+                    if write is not None:
+                        assert device is not None
+                        latest = device._write_credentials(write.ticket)
+                        if write.access_expired(latest):
+                            raise ClientError("unauthenticated")
+                        retry_token = latest.access_token
+                result = attempt(
+                    operation,
+                    body,
+                    retry_token,
+                    deadline,
+                )
+            except ClientError as failure:
+                if (
+                    offline is None
+                    or not offline.allows_fallback(failure)
+                    or device is None
+                    or ticket is None
+                ):
+                    raise
+                return device._cache_result(
+                    ticket, operation, body, offline, from_cache=True
+                )
+            if logout_failure is not None:
+                raise logout_failure
             if store is not None:
-                _finish_auth(store, operation, result, snapshot, generation, deadline)
+                _finish_auth(
+                    store,
+                    operation,
+                    result,
+                    snapshot,
+                    generation,
+                    deadline,
+                    cleared=logout,
+                )
+            if offline is not None:
+                if device is not None and ticket is not None:
+                    return device._cache_result(
+                        ticket, operation, body, offline, result=result
+                    )
+                return offline.decode(result, ReadMetadata())
             return result
+        except ClientError as remote_error:
+            if logout_failure is not None and logout_failure is not remote_error:
+                raise logout_failure from remote_error
+            raise
         finally:
             if store is not None:
                 store._release(generation)
@@ -411,6 +511,7 @@ class HttpTransport:
         deadline: float,
         *,
         credentials: bool = False,
+        write: _Delivery | None = None,
     ) -> object:
         refresh = operation == "auth.refresh"
         state = _state.get() or _RequestState()
@@ -426,15 +527,22 @@ class HttpTransport:
             from ._sync_network import _deadline, _remaining
 
             context = _deadline.set(deadline)
+            lost_connection = False
             status: int | None = None
             reason: str | None = None
             failure: ClientError | None = None
-            headers = {"Content-Type": "application/json"}
+            headers = {
+                "Content-Type": _MEDIA_TYPE if write is not None else "application/json"
+            }
+            if write is not None:
+                headers["Accept"] = _MEDIA_TYPE
             if token is not None:
                 headers["Authorization"] = "Bearer " + token
             try:
                 try:
                     _remaining()
+                    if write is not None:
+                        write.start()
                     with client.stream(
                         "POST",
                         self._origin + "/" + operation,
@@ -472,7 +580,16 @@ class HttpTransport:
                             observation.record_body(data)
                         if not refresh:
                             state.finish()
-                        value = _response(data, status)
+                        value = (
+                            _write_response(
+                                data,
+                                status,
+                                response.headers.get("content-type", ""),
+                                write.key,
+                            )
+                            if write is not None
+                            else _response(data, status)
+                        )
                         if refresh:
                             try:
                                 decoded = _read_credentials(value)
@@ -504,6 +621,7 @@ class HttpTransport:
                     if observation is not None:
                         observation.details.extend((type(error).__name__, str(error)))
                     reason = "unavailable"
+                    lost_connection = status is None and state.connection_lost
                 except ClientError as error:
                     if (
                         refresh
@@ -517,6 +635,7 @@ class HttpTransport:
                 _deadline.reset(context)
             if reason is not None:
                 failure = ClientError(reason, status)
+                failure._connection_lost = lost_connection
             if failure is not None:
                 failure._outcome_unknown = state.outcome_unknown
                 raise failure

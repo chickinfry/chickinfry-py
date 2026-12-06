@@ -119,6 +119,7 @@ def _decode_app_auth_action_tokens(
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class AppAuthDeviceRequestsRow:
     approved_at: _builtins.str | None
+    authenticated_at: _builtins.str | None
     consumed_at: _builtins.str | None
     created_at: _builtins.str
     device_code_hash: _builtins.str
@@ -136,6 +137,11 @@ _app_auth_device_requests_table = Table(
     {
         "approved_at": Column[_builtins.str | None](
             "approved_at",
+            "timestamp",
+            True,
+        ),
+        "authenticated_at": Column[_builtins.str | None](
+            "authenticated_at",
             "timestamp",
             True,
         ),
@@ -204,6 +210,7 @@ def _decode_app_auth_device_requests(
 ) -> AppAuthDeviceRequestsRow:
     return AppAuthDeviceRequestsRow(
         approved_at=_read_string_nullable(row["approved_at"]),
+        authenticated_at=_read_string_nullable(row["authenticated_at"]),
         consumed_at=_read_string_nullable(row["consumed_at"]),
         created_at=_read_string(row["created_at"]),
         device_code_hash=_read_string(row["device_code_hash"]),
@@ -555,6 +562,7 @@ def _decode_app_auth_refresh_tokens(
 
 @dataclass(frozen=True, slots=True, kw_only=True, repr=False)
 class AppAuthSessionsRow:
+    authenticated_at: _builtins.str | None
     created_at: _builtins.str
     expires_at: _builtins.str
     first_login_at: _builtins.str | None
@@ -570,6 +578,11 @@ class AppAuthSessionsRow:
 _app_auth_sessions_table = Table(
     "app_auth_sessions",
     {
+        "authenticated_at": Column[_builtins.str | None](
+            "authenticated_at",
+            "timestamp",
+            True,
+        ),
         "created_at": Column[_builtins.str](
             "created_at",
             "timestamp",
@@ -635,6 +648,7 @@ def _decode_app_auth_sessions(
     row: Mapping[_builtins.str, object],
 ) -> AppAuthSessionsRow:
     return AppAuthSessionsRow(
+        authenticated_at=_read_string_nullable(row["authenticated_at"]),
         created_at=_read_string(row["created_at"]),
         expires_at=_read_string(row["expires_at"]),
         first_login_at=_read_string_nullable(row["first_login_at"]),

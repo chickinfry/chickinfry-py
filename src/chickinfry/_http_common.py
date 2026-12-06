@@ -48,10 +48,24 @@ def _reject_constant(value: str) -> object:
     raise ValueError
 
 
-def _json_value(body: bytes) -> object:
+def _object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError
+        result[key] = value
+    return result
+
+
+def _json_value(body: bytes, *, unique_keys: bool = False) -> object:
     try:
         return cast(
-            object, json.loads(body.decode("utf-8"), parse_constant=_reject_constant)
+            object,
+            json.loads(
+                body.decode("utf-8"),
+                parse_constant=_reject_constant,
+                object_pairs_hook=_object if unique_keys else None,
+            ),
         )
     except (ValueError, UnicodeError, RecursionError):
         pass

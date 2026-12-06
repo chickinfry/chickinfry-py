@@ -164,6 +164,7 @@ class _Backend(httpcore.NetworkBackend):
         _remaining(timeout)
         # The OS resolver cannot be interrupted, but the budget is rechecked before new I/O.
         addresses = socket.getaddrinfo(host, port, 0, socket.SOCK_STREAM)
+        errors: list[OSError] = []
         for family, kind, protocol, _, address in addresses:
             _remaining(timeout)
             sock = socket.socket(family, kind, protocol)
@@ -188,11 +189,14 @@ class _Backend(httpcore.NetworkBackend):
             except TimeoutError:
                 sock.close()
                 raise
-            except OSError:
+            except OSError as error:
                 sock.close()
+                errors.append(error)
             except BaseException:
                 sock.close()
                 raise
+        if errors:
+            raise OSError from ExceptionGroup("Connection attempts failed", errors)
         raise OSError
 
 

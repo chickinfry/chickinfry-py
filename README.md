@@ -249,6 +249,25 @@ the CLI's generator wiring and support gate remain separate work. Browser
 cookie sessions are also unsupported. Cookie-only requests are anonymous in
 this native-only runtime; the browser cookie/bearer mixing rule does not apply.
 
+## Offline reads (preview)
+
+A generated `method: GET` operation can store its validated response when the
+native transport has a durable device scope and an established session. Both
+transports make the usual HTTP call first. A recognized connection failure can
+return a previously stored result for the same account, operation, input, and
+contract revision. Cache metadata lives alongside the business fields as
+`result.metadata` with `from_cache`, `pending`, and `stored_at`. The timestamp
+is present only for results written to device storage or restored from it.
+
+A disconnected read with no stored result raises `offline_cache_miss`.
+A disconnected operation declared `offline: false` raises
+`offline_unavailable`. Cache storage errors use `offline_storage_error` and
+`reason` to report `capacity`, `corrupt`, `permission`, or `unavailable`.
+Server denials and response validation still apply. Once the session expires,
+cached data requires reauthentication. Switching accounts clears the previous
+account's cache. Device-bound sign-out clears the cache locally even if the
+remote call fails.
+
 ## Device persistence bridge (preview)
 
 The runtime includes a private bridge for generated clients to supply trusted

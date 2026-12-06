@@ -25,6 +25,9 @@ _STAMP = re.compile(
     r"(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}(?::[0-9]{2})?)"
 )
 _UUID = re.compile(r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}")
+_MAX_SAFE = 9007199254740991
+# PostgreSQL's extended protocol encodes the parameter count as a 16-bit integer.
+_MAX_PARAMETERS = 65535
 
 
 def parse_date(value: str) -> date:
@@ -110,6 +113,12 @@ def decode_value(kind: ScalarKind, nullable: bool, value: object) -> object:
 
 
 class DatabasePort(Protocol):
+    """Ports may set supports_share_lock = True on an active transaction object that
+    can run FOR SHARE; ports without the attribute reject lock="share".
+
+    Ports with a lower bind limit may set max_bind_parameters.
+    """
+
     async def query(
         self, sql: str, parameters: Sequence[object]
     ) -> Sequence[Mapping[str, object]]: ...
@@ -332,7 +341,15 @@ class Repository(Generic[R]):
         order_by: Sequence[Order] = (),
         limit: int | None = None,
         offset: int | None = None,
+        lock: Literal["share"] | None = None,
     ) -> list[R]:
+        if lock is not None:
+            if lock != "share":
+                raise ValueError("Unsupported read lock.")
+            if getattr(self._port, "supports_share_lock", False) is not True:
+                raise ValueError(
+                    "This connection does not support shared read locks in an active transaction."
+                )
         params: list[object] = []
         sql = f"select {self._select} from {self._name}"
         if where is not None:
@@ -347,15 +364,34 @@ class Repository(Generic[R]):
             sql += " order by " + ", ".join(orders)
         for name, value in (("limit", limit), ("offset", offset)):
             if value is not None:
-                if type(value) is not int or not 0 <= value <= 9007199254740991:
+                if type(value) is not int or not 0 <= value <= _MAX_SAFE:
                     raise ValueError("Pagination requires non-negative safe integers.")
                 params.append(value)
                 sql += f" {name} ${len(params)}"
+        if lock is not None:
+            sql += " for share"
         return self._rows(await self._port.query(sql, params))
 
-    async def find_by_id(self, key: Mapping[str, object]) -> R | None:
-        rows = await self.find_many(where=self._key(key), limit=1)
+    async def find_by_id(
+        self, key: Mapping[str, object], *, lock: Literal["share"] | None = None
+    ) -> R | None:
+        rows = await self.find_many(where=self._key(key), limit=1, lock=lock)
         return rows[0] if rows else None
+
+    async def count(self, where: Filter | None = None) -> int:
+        params: list[object] = []
+        sql = f'select count(*)::text as "count" from {self._name}'
+        if where is not None:
+            sql += " where " + _compile(where, self.table, params)
+        rows = await self._port.query(sql, params)
+        value = rows[0].get("count") if len(rows) == 1 else None
+        if (
+            not isinstance(value, str)
+            or not re.fullmatch(r"[0-9]{1,16}", value)
+            or int(value) > _MAX_SAFE
+        ):
+            raise ValueError("Invalid row count.")
+        return int(value)
 
     async def insert(self, values: Mapping[str, object]) -> R:
         return await self._insert(values, upsert=False)
@@ -363,10 +399,44 @@ class Repository(Generic[R]):
     async def upsert(self, values: Mapping[str, object]) -> R:
         return await self._insert(values, upsert=True)
 
-    async def _insert(self, values: Mapping[str, object], *, upsert: bool) -> R:
+    def _insert_record(self, values: Mapping[str, object]) -> None:
         self._record(values, tuple(self.table.columns))
         if any(name not in values for name in self.table.required_insert):
             raise ValueError("Missing required insert column value.")
+
+    async def insert_many(self, rows: Sequence[Mapping[str, object]]) -> None:
+        if isinstance(rows, (str, bytes)) or not isinstance(rows, Sequence):
+            raise ValueError("Batch insert rows must be a sequence.")
+        if not rows:
+            return
+        limit = min(
+            _MAX_PARAMETERS, getattr(self._port, "max_bind_parameters", _MAX_PARAMETERS)
+        )
+        params: list[object] = []
+        tuples = []
+        for values in rows:
+            self._insert_record(values)
+            placeholders = []
+            for key, column in self.table.columns.items():
+                if key not in values:
+                    placeholders.append("default")
+                    continue
+                if len(params) == limit:
+                    raise ValueError(
+                        "Batch insert exceeds the database parameter limit."
+                    )
+                params.append(column.encode(values[key]))
+                placeholders.append(f"${len(params)}")
+            tuples.append("(" + ", ".join(placeholders) + ")")
+        names = ", ".join(
+            quote_identifier(column.name) for column in self.table.columns.values()
+        )
+        await self._port.query(
+            f"insert into {self._name} ({names}) values {', '.join(tuples)}", params
+        )
+
+    async def _insert(self, values: Mapping[str, object], *, upsert: bool) -> R:
+        self._insert_record(values)
         keys = [name for name in self.table.columns if name in values]
         params = [self.table.columns[key].encode(values[key]) for key in keys]
         sql = f"insert into {self._name}"

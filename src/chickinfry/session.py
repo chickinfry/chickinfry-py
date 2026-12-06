@@ -140,6 +140,16 @@ def _refresh_candidate(operation: str, error: ClientError) -> bool:
     )
 
 
+def _logout_access_token(previous: SessionCredentials, refreshed: object) -> str:
+    assert isinstance(refreshed, SessionCredentials)
+    if (refreshed.user_id, refreshed.session_id) != (
+        previous.user_id,
+        previous.session_id,
+    ):
+        raise ClientError("internal")
+    return refreshed.access_token
+
+
 @runtime_checkable
 class _SessionStore(Protocol):
     _condition: threading.Condition
@@ -183,12 +193,16 @@ def _finish_auth(
     snapshot: SessionCredentials | None,
     generation: int,
     deadline: float | None = None,
+    *,
+    cleared: bool = False,
 ) -> None:
     if operation not in _SESSION_ISSUERS and operation != "auth.logout":
         return
     record = read_record(response)
     if operation == "auth.logout":
         read_string(record.get("status"))
+        if cleared:
+            return
         credentials = None
     else:
         if operation == "auth.signup" and "access_token" not in record:

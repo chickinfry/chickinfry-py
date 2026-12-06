@@ -87,6 +87,7 @@ class User:
 class Session:
     id: str
     user: User
+    authenticated_at: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -546,7 +547,7 @@ def create_worker_entrypoint(
                 raise RuntimeError("Application setup failed.") from None
             options = resolved
             if _realtime and sys.platform == "emscripten":
-                from ._workerd import _realtime_authorize_path, _realtime_request
+                from ._host import _realtime_authorize_path, _realtime_request
 
                 # The engine callback carries its own proof and no session, so it
                 # skips session authentication and is answered by the JS host.
@@ -565,7 +566,7 @@ def create_worker_entrypoint(
                 and _auth_config is not None
                 and _auth_hooks is not None
             ):
-                from ._workerd import _authenticate
+                from ._host import _authenticate
 
                 hooks, providers = _auth_hooks(options)
                 response, request = await _authenticate(
@@ -574,7 +575,7 @@ def create_worker_entrypoint(
                 if response is not None:
                     return response
         if _realtime and sys.platform == "emscripten":
-            from ._workerd import _realtime_request
+            from ._host import _realtime_request
 
             early = await _realtime_request(
                 incoming,
@@ -604,7 +605,7 @@ def create_worker_entrypoint(
         )
 
     if sys.platform == "emscripten":
-        from ._workerd import _fetch
+        from ._host import _fetch
 
         original = fetch
 
