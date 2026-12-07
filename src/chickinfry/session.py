@@ -195,6 +195,7 @@ def _finish_auth(
     deadline: float | None = None,
     *,
     cleared: bool = False,
+    request: bytes | None = None,
 ) -> None:
     if operation not in _SESSION_ISSUERS and operation != "auth.logout":
         return
@@ -211,6 +212,19 @@ def _finish_auth(
             raise ClientError("internal")
         credentials = _read_credentials(record)
 
+    from ._device import _DeviceStore, _signup_response
+
+    if (
+        credentials is not None
+        and isinstance(store, _DeviceStore)
+        and request is not None
+    ):
+        validator = _signup_response.get()
+        if validator is not None:
+            validator(response)
+        with store._locked(deadline):
+            store._replace_authenticated(credentials, generation, request)
+        return
     with store._locked(deadline):
         if not store._current(snapshot, generation):
             if snapshot is None:

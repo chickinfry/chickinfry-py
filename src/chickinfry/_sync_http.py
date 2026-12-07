@@ -296,6 +296,7 @@ class HttpTransport:
                     generation,
                     deadline,
                     cleared=logout,
+                    request=body,
                 )
             if offline is not None:
                 if device is not None and ticket is not None:

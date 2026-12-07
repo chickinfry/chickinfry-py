@@ -14,7 +14,7 @@
     },
     {
       "path": "conformance/driver/main.py",
-      "sha256": "a0eae0a676c205896f5382449803159e5833b2202cf91e4c2d08cc9bee19e99e"
+      "sha256": "b0ab7d25f554995fe9fbbd4ddf06989067a6534b8a549ac8c7f8d216f2cb4f5c"
     },
     {
       "path": "conformance/driver/realtime_trial.py",
@@ -50,7 +50,7 @@
     },
     {
       "path": "src/chickinfry/_device.py",
-      "sha256": "832ea068c7e7c80349e8150787922e6e16402eb83c04a4a35181f14a7c495101"
+      "sha256": "83b9a65fe1efc6e09f7e3443c1e65ad98150a5aad97bb68b0ebab4b2af119be0"
     },
     {
       "path": "src/chickinfry/_device_windows.py",
@@ -94,7 +94,7 @@
     },
     {
       "path": "src/chickinfry/_sync_http.py",
-      "sha256": "45663d3f9b47920082c76f9d203ace4dd49d738a10cf264f7bea4736b40c61de"
+      "sha256": "944a39c88b220e182d15af82ff8fa24a64cb737f01c98f9b44aedb2eddaa1780"
     },
     {
       "path": "src/chickinfry/_sync_network.py",
@@ -118,7 +118,7 @@
     },
     {
       "path": "src/chickinfry/http.py",
-      "sha256": "d863aa4b7589c95bccde91f10194ef626524811385dbd393e06e1dee93fae72e"
+      "sha256": "dc70063641caa91a02233e05aae7ea89180ad2f6b6f80c4615ffa30f31058748"
     },
     {
       "path": "src/chickinfry/orm.py",
@@ -142,11 +142,11 @@
     },
     {
       "path": "src/chickinfry/session.py",
-      "sha256": "41fb22f7b46fd3fb82806e49ff69cf458905f90f6de5cae0073916e3c9b6bdeb"
+      "sha256": "82977c07a89c724c9fff3043f0f696e3ae9ee664e3263d4e1f95f5035a30c43c"
     },
     {
       "path": "src/chickinfry/signup.py",
-      "sha256": "62169277ae9dd84d2884c268b9c094c7543a3dc2a38a256f9e6c1a3782a96966"
+      "sha256": "b8fe15111351ce61a808dfcfcf4faeadf4c3390f8da403183a4ee6f00291eb65"
     },
     {
       "path": "src/chickinfry/wire.py",

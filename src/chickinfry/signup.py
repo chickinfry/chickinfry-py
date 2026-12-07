@@ -1,7 +1,9 @@
 from collections.abc import Callable, Mapping
+from datetime import datetime, timezone
 from threading import Lock
-from typing import TYPE_CHECKING, TypeVar
+from typing import TYPE_CHECKING, TypeVar, cast
 
+from ._device import _DeviceStore, _signup_response, _signup_selection, _time
 from .errors import ClientError
 from .session import _read_credentials
 from .wire import read_record, read_string
@@ -17,10 +19,139 @@ _EMAIL_WHITESPACE = (
     "\u2028\u2029\u202f\u205f\u3000\ufeff"
 )
 _Output = TypeVar("_Output")
+_Transport = TypeVar("_Transport")
+_TARGET_OPERATIONS = {"auth.verify_email", "auth.send_verification_email"}
+_SIGNUP_OPERATIONS = _TARGET_OPERATIONS | {"auth.signup", "auth.signin", "auth.logout"}
+
+
+def _signup_transport(
+    transport: _Transport, project: str, sdk_path: str | None = None
+) -> _Transport:
+    # SDKs generated before app scoping supplied only a project and a package path.
+    return transport
+
+
+def _attempts(state: Mapping[str, object]) -> dict[str, dict[str, object]]:
+    return cast(dict[str, dict[str, object]], state["attempts"])
+
+
+def _prepare_device(
+    store: _DeviceStore,
+    operation: str,
+    payload: Mapping[str, object],
+) -> tuple[dict[str, object], dict[str, object], str]:
+    state = store._snapshot()
+    started = datetime.now(timezone.utc).isoformat()
+    now = _time(started)
+    result = dict(payload)
+    attempts = _attempts(state)
+    expired = tuple(
+        key
+        for key, attempt in attempts.items()
+        if now - _time(cast(str, attempt["started_at"])) >= 86_400_000_000
+    )
+    if expired:
+        for _ in range(3):
+            if store._remove_attempts(
+                expired,
+                expected_generation=cast(int, state["generation"]),
+                expected_auth_generation=cast(int, state["auth_generation"]),
+            ):
+                break
+            state = store._snapshot()
+            attempts = _attempts(state)
+            expired = tuple(
+                key
+                for key, attempt in attempts.items()
+                if now - _time(cast(str, attempt["started_at"])) >= 86_400_000_000
+            )
+            if not expired:
+                break
+        state = store._snapshot()
+        attempts = _attempts(state)
+    if (
+        operation in _TARGET_OPERATIONS
+        and "email" not in result
+        and "attempt" not in result
+    ):
+        live = [
+            attempt
+            for attempt in store._signup_attempts(state).values()
+            if now - _time(cast(str, attempt["started_at"])) < 86_400_000_000
+        ]
+        if (
+            now < cast(int, state.get("signup_overflow_until", 0))
+            or len(live) != 1
+            or now < _time(cast(str, live[0]["started_at"]))
+        ):
+            raise ClientError("invalid_argument")
+        result["attempt"] = live[0]["attempt"]
+    if operation == "auth.logout" and state["session"] is None:
+        store._transition(
+            None,
+            expected_generation=cast(int, state["generation"]),
+            expected_auth_generation=cast(int, state["auth_generation"]),
+            screens=None,
+        )
+    return result, state, started
+
+
+def _complete_device(
+    store: _DeviceStore,
+    operation: str,
+    payload: Mapping[str, object],
+    response: object,
+    state: Mapping[str, object],
+    started: str,
+) -> None:
+    if operation == "auth.signup":
+        record = read_record(response)
+        attempt = read_string(record.get("attempt"))
+        if record.get("accepted") is not True or not attempt:
+            raise ClientError("internal")
+        for _ in range(3):
+            try:
+                current = store._snapshot()
+            except ClientError as error:
+                if not store._location_ready or not store._recoverable(error):
+                    raise
+                current = dict(state)
+            if current["auth_generation"] != state["auth_generation"]:
+                return
+            generation = cast(int, current["generation"])
+            try:
+                if store._save_attempt(
+                    attempt,
+                    {
+                        "attempt": attempt,
+                        "email": _normalize_email(payload.get("email")),
+                        "started_at": started,
+                        "sequence": generation + 1,
+                    },
+                    expected_generation=generation,
+                    expected_auth_generation=cast(int, state["auth_generation"]),
+                    allow_overflow=True,
+                ):
+                    return
+            except ClientError as error:
+                if store._location_ready and store._recoverable(error):
+                    return
+                raise
 
 
 def _normalize_email(value: object) -> str:
     return read_string(value).strip(_EMAIL_WHITESPACE).lower()
+
+
+def _decode_signup_response(
+    operation: str,
+    value: object,
+    decode: Callable[[object], _Output],
+    target: list[_Output],
+) -> None:
+    if operation == "auth.signup":
+        raise ClientError("internal")
+    target.append(decode(value))
 
 
 class SignupBinding:
@@ -105,6 +236,40 @@ class SignupBinding:
         decode: Callable[[object], _Output],
     ) -> _Output:
         """Invoke a synchronous SDK operation without changing its public result."""
+        store = getattr(transport, "_store", None)
+        if isinstance(store, _DeviceStore) and operation in _SIGNUP_OPERATIONS:
+            request, state, started = _prepare_device(store, operation, payload)
+            if (
+                operation in _TARGET_OPERATIONS
+                and "attempt" in request
+                and "email" in request
+            ):
+                raise ClientError("invalid_argument")
+            send = (
+                transport.invoke
+                if operation == "auth.logout"
+                else getattr(transport, "invoke_public", transport.invoke)
+            )
+            selection = (
+                (store, cast(int, state["auth_generation"]))
+                if operation in _TARGET_OPERATIONS
+                and "attempt" in request
+                and "attempt" not in payload
+                else None
+            )
+            token = _signup_selection.set(selection)
+            decoded: list[_Output] = []
+            response_token = _signup_response.set(
+                lambda value: _decode_signup_response(operation, value, decode, decoded)
+            )
+            try:
+                response = send(operation, request)
+            finally:
+                _signup_response.reset(response_token)
+                _signup_selection.reset(token)
+            result = decoded[0] if decoded else decode(response)
+            _complete_device(store, operation, request, response, state, started)
+            return result
         prepared, email, signup = self._prepare(operation, payload)
         try:
             response = transport.invoke(operation, prepared)
@@ -123,6 +288,44 @@ class SignupBinding:
         decode: Callable[[object], _Output],
     ) -> _Output:
         """Invoke an asynchronous SDK operation using the same signup binding."""
+        store = getattr(transport, "_store", None)
+        if isinstance(store, _DeviceStore) and operation in _SIGNUP_OPERATIONS:
+            request, state, started = await store._async_call(
+                _prepare_device, store, operation, payload
+            )
+            if (
+                operation in _TARGET_OPERATIONS
+                and "attempt" in request
+                and "email" in request
+            ):
+                raise ClientError("invalid_argument")
+            send = (
+                transport.invoke
+                if operation == "auth.logout"
+                else getattr(transport, "invoke_public", transport.invoke)
+            )
+            selection = (
+                (store, cast(int, state["auth_generation"]))
+                if operation in _TARGET_OPERATIONS
+                and "attempt" in request
+                and "attempt" not in payload
+                else None
+            )
+            token = _signup_selection.set(selection)
+            decoded: list[_Output] = []
+            response_token = _signup_response.set(
+                lambda value: _decode_signup_response(operation, value, decode, decoded)
+            )
+            try:
+                response = await send(operation, request)
+            finally:
+                _signup_response.reset(response_token)
+                _signup_selection.reset(token)
+            result = decoded[0] if decoded else decode(response)
+            await store._async_call(
+                _complete_device, store, operation, request, response, state, started
+            )
+            return result
         prepared, email, signup = self._prepare(operation, payload)
         try:
             response = await transport.invoke(operation, prepared)

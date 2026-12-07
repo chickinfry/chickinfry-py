@@ -43,6 +43,12 @@ _T = TypeVar("_T")
 _device_worker: ContextVar["tuple[_DeviceStore, asyncio.AbstractEventLoop] | None"] = (
     ContextVar("_device_worker", default=None)
 )
+_signup_selection: ContextVar["tuple[_DeviceStore, int] | None"] = ContextVar(
+    "_signup_selection", default=None
+)
+_signup_response: ContextVar[Callable[[object], object] | None] = ContextVar(
+    "_signup_response", default=None
+)
 
 
 class _Attempt(dict[str, object]):
@@ -58,6 +64,7 @@ _MAX_BYTES = 8 * 1024
 _MAX_CACHE_BYTES = 2 * 1024 * 1024
 _CAPACITY_ERRORS = {errno.ENOSPC, getattr(errno, "EDQUOT", 122)}
 _MAX_ATTEMPTS = 3
+_SIGNUP_COMMIT_ATTEMPTS = 3
 _MAX_ID = 36
 _MAX_EMAIL = 320
 _MAX_SCREEN = 64
@@ -431,6 +438,8 @@ class _DeviceStore(_DeviceSessionStore):
         self._refresh_request: str | None = None
         self._memory_success = False
         self._auth_high_water = 0
+        self._signup_memory_generation: int | None = None
+        self._signup_memory: dict[str, dict[str, object]] = {}
 
     def _check_loop(self) -> None:
         worker = _device_worker.get()
@@ -832,6 +841,9 @@ class _DeviceStore(_DeviceSessionStore):
             state.setdefault("refresh_request", None)
             state.setdefault("auth_request", None)
             owners = {"discarded_write_user", "retained_write_user"}.intersection(state)
+            overflow = state.get("signup_overflow_until", 0)
+            if type(overflow) is not int or not 0 <= overflow <= _MAX_INT:
+                raise ValueError
             if len(owners) > 1 or any(
                 not isinstance(owner, str)
                 or not 0 < len(owner) <= _MAX_ID
@@ -840,7 +852,7 @@ class _DeviceStore(_DeviceSessionStore):
             ):
                 raise ValueError
             if (
-                set(state) - owners
+                set(state) - owners - {"signup_overflow_until"}
                 != {
                     "version",
                     "scope",
@@ -1120,7 +1132,22 @@ class _DeviceStore(_DeviceSessionStore):
                     ):
                         merged[kind + "_unknown"] = False
                         merged[kind + "_request"] = None
-            merged["attempts"] = self._merge_attempts(base, memory, latest)
+            before_session, after_session = latest["session"], merged["session"]
+            if (
+                isinstance(before_session, dict)
+                and isinstance(after_session, dict)
+                and before_session.get("user_id") != after_session.get("user_id")
+            ):
+                merged["attempts"] = {}
+                merged.pop("signup_overflow_until", None)
+            else:
+                merged["attempts"] = self._merge_attempts(base, memory, latest)
+                overflow = max(
+                    cast(int, latest.get("signup_overflow_until", 0)),
+                    cast(int, memory.get("signup_overflow_until", 0)),
+                )
+                if overflow:
+                    merged["signup_overflow_until"] = overflow
             if merged != latest:
                 merged["generation"] = cast(int, latest["generation"]) + 1
             self._pending_view = deepcopy(merged)
@@ -1340,6 +1367,7 @@ class _DeviceStore(_DeviceSessionStore):
                         generation=cast(int, state["generation"]) + 1,
                         auth_generation=max(auth_generation, self._auth_high_water) + 1,
                     )
+                    state.pop("signup_overflow_until", None)
                     self._write(record, state)
                 self._volatile = False
                 self._pending = self._candidate = self._pending_view = None
@@ -1391,6 +1419,91 @@ class _DeviceStore(_DeviceSessionStore):
             value = attempts.get(screen_id)
             return None if value is None else self._validate_attempt(screen_id, value)
 
+    def _signup_attempts(
+        self, state: Mapping[str, object]
+    ) -> dict[str, dict[str, object]]:
+        with self._locked():
+            if state["auth_generation"] != self._signup_memory_generation:
+                self._signup_memory.clear()
+            now = _time(datetime.now(timezone.utc).isoformat())
+            self._signup_memory = {
+                key: item
+                for key, item in self._signup_memory.items()
+                if now - _time(cast(str, item["started_at"])) < 86_400_000_000
+            }
+            return {
+                **self._signup_memory,
+                **cast(dict[str, dict[str, object]], state["attempts"]),
+            }
+
+    def _replace_authenticated(
+        self, credentials: SessionCredentials, generation: int, request: bytes
+    ) -> None:
+        from .signup import _normalize_email
+
+        auth_generation = self._call_auth_generations.get(generation)
+        if auth_generation is None:
+            return
+        payload = json.loads(request)
+        for _ in range(_SIGNUP_COMMIT_ATTEMPTS):
+            offline = False
+            try:
+                state = self._snapshot()
+            except ClientError as error:
+                saved = self._pending or self._baseline
+                if (
+                    not self._location_ready
+                    or not self._recoverable(error)
+                    or saved is None
+                ):
+                    raise
+                state = deepcopy(saved)
+                offline = True
+            if state["auth_generation"] != auth_generation:
+                return
+            previous = state["session"]
+            switched = (
+                isinstance(previous, dict)
+                and previous.get("user_id") != credentials.user_id
+            )
+            attempts = self._signup_attempts(state)
+            email = (
+                _normalize_email(payload["email"])
+                if isinstance(payload.get("email"), str)
+                else next(
+                    (
+                        item["email"]
+                        for item in attempts.values()
+                        if item["attempt"] == payload.get("attempt")
+                    ),
+                    None,
+                )
+            )
+            screens = tuple(
+                key
+                for key, item in attempts.items()
+                if switched or item["email"] == email
+            )
+            if offline:
+                self._keep_memory(
+                    credentials,
+                    persisted_auth_generation=auth_generation,
+                    persisted_session=previous,
+                    screens=screens,
+                )
+            if offline or self._accept_login(
+                credentials,
+                expected_generation=cast(int, state["generation"]),
+                user_id=credentials.user_id,
+                expected_auth_generation=auth_generation,
+                screens=screens,
+            ):
+                for key in screens:
+                    self._signup_memory.pop(key, None)
+                self._signup_memory_generation = self._auth_generation
+                return
+        raise ClientError("failed_precondition")
+
     def _save_attempt(
         self,
         screen_id: str,
@@ -1399,6 +1512,7 @@ class _DeviceStore(_DeviceSessionStore):
         expected_generation: int,
         remove_screens: tuple[str, ...] = (),
         expected_auth_generation: int | None = None,
+        allow_overflow: bool = False,
     ) -> bool:
         attempt = self._validate_attempt(screen_id, dict(value))
         with self._locked():
@@ -1424,7 +1538,29 @@ class _DeviceStore(_DeviceSessionStore):
                     for screen in remove_screens:
                         attempts.pop(screen, None)
                     if screen_id not in attempts and len(attempts) >= _MAX_ATTEMPTS:
-                        raise _storage_error("resource_exhausted")
+                        if not allow_overflow:
+                            raise _storage_error("resource_exhausted")
+                        self._signup_attempts(state)
+                        self._signup_memory_generation = auth_generation
+                        self._signup_memory[screen_id] = attempt
+                        if len(self._signup_memory) > _MAX_ATTEMPTS:
+                            oldest = min(
+                                self._signup_memory,
+                                key=lambda key: _time(
+                                    cast(str, self._signup_memory[key]["started_at"])
+                                ),
+                            )
+                            self._signup_memory.pop(oldest)
+                        deadline = (
+                            _time(cast(str, attempt["started_at"])) + 86_400_000_000
+                        )
+                        if deadline > cast(int, state.get("signup_overflow_until", 0)):
+                            state["signup_overflow_until"] = deadline
+                            state["generation"] = expected_generation + 1
+                            candidate = state
+                            self._commit(record, state)
+                            self._load(state)
+                        return True
                     attempts[screen_id] = attempt
                     state["generation"] = expected_generation + 1
                     candidate = state
@@ -1457,15 +1593,27 @@ class _DeviceStore(_DeviceSessionStore):
                     else:
                         state = deepcopy(fallback)
                     if (
-                        state["generation"] == expected_generation
+                        cast(int, state["generation"]) >= expected_generation
                         and state["auth_generation"] == auth_generation
                     ):
                         attempts = cast(dict[str, object], state["attempts"])
+                        next_generation = cast(int, state["generation"]) + 1
                         for screen in remove_screens:
                             attempts.pop(screen, None)
                         if screen_id in attempts or len(attempts) < _MAX_ATTEMPTS:
-                            attempts[screen_id] = attempt
-                            state["generation"] = expected_generation + 1
+                            attempts[screen_id] = {
+                                **attempt,
+                                "sequence": next_generation,
+                            }
+                            state["generation"] = next_generation
+                            self._hold(state)
+                        elif allow_overflow:
+                            state["signup_overflow_until"] = max(
+                                cast(int, state.get("signup_overflow_until", 0)),
+                                _time(cast(str, attempt["started_at"]))
+                                + 86_400_000_000,
+                            )
+                            state["generation"] = next_generation
                             self._hold(state)
                 raise
 
@@ -1621,6 +1769,13 @@ class _DeviceStore(_DeviceSessionStore):
                     ):
                         raise ClientError("failed_precondition")
             attempts = cast(dict[str, object], state["attempts"])
+            previous = state["session"]
+            if screens is None or (
+                credentials is not None
+                and isinstance(previous, dict)
+                and previous.get("user_id") != credentials.user_id
+            ):
+                state.pop("signup_overflow_until", None)
             if screens is None:
                 attempts.clear()
             else:
@@ -1721,6 +1876,12 @@ class _DeviceStore(_DeviceSessionStore):
                     "refresh_request": None,
                     "auth_request": None,
                 }
+            previous = state["session"]
+            if (
+                isinstance(previous, dict)
+                and previous.get("user_id") != credentials.user_id
+            ):
+                state.pop("signup_overflow_until", None)
             state.update(
                 auth_generation=_next_auth_generation(
                     state, credentials, floor=self._auth_high_water
@@ -1802,6 +1963,14 @@ def _register_request(
         )
         try:
             snapshot, generation = store._register(deadline, allow_empty=public)
+            signup = _signup_selection.get()
+            if (
+                signup is not None
+                and device is signup[0]
+                and device._auth_generation != signup[1]
+            ):
+                store._release(generation)
+                raise ClientError("invalid_argument")
         except ClientError as error:
             if logout and device is not None and error.code == "unauthenticated":
                 device._discard_retained_writes()

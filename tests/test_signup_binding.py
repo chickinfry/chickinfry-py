@@ -2,6 +2,8 @@ import asyncio
 import json
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from dataclasses import asdict
+from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -12,6 +14,7 @@ from chickinfry import (
     OperationError,
     SignupBinding,
 )
+from chickinfry.errors import _storage_error
 from chickinfry.wire import read_record
 
 from .peer import Peer, Received, json_bytes, respond
@@ -82,6 +85,131 @@ async def invoke(
 
                 setattr(call, "requests", peer.received)
                 yield call
+
+
+async def test_reopened_device_uses_only_a_single_pending_attempt(
+    tmp_path: Path,
+) -> None:
+    signups = 0
+
+    async def handler(received: Received, writer: asyncio.StreamWriter) -> None:
+        nonlocal signups
+        if received.path == "/auth.signup":
+            signups += 1
+            await respond(
+                writer, json_bytes({"accepted": True, "attempt": f"signup-{signups}"})
+            )
+        elif received.path == "/auth.signin":
+            email = json.loads(received.body)["email"]
+            session = {**asdict(credentials()), "user_id": email, "session_id": email}
+            await respond(writer, json_bytes(session))
+        else:
+            await respond(writer, received.body)
+
+    async with Peer(handler) as peer:
+
+        async def call(operation: str, payload: Mapping[str, object]) -> object:
+            async with AsyncHttpTransport(
+                peer.origin, persist={"dir": str(tmp_path)}
+            ) as transport:
+                store = transport._device_store(
+                    app="example", project="example", environment="test"
+                )
+                return await SignupBinding().invoke_async(
+                    transport.with_session(store), operation, payload, read_record
+                )
+
+        await call("auth.signup", {"email": "a@example.invalid", "password": "unused"})
+        assert await call("auth.send_verification_email", {}) == {"attempt": "signup-1"}
+        await call("auth.signup", {"email": "b@example.invalid", "password": "unused"})
+        count = len(peer.received)
+        with pytest.raises(
+            ClientError, check=lambda error: error.code == "invalid_argument"
+        ):
+            await call("auth.send_verification_email", {})
+        assert len(peer.received) == count
+        await call("auth.signin", {"email": "a@example.invalid", "password": "unused"})
+        await call(
+            "auth.signin", {"email": "new@example.invalid", "password": "unused"}
+        )
+        count = len(peer.received)
+        with pytest.raises(
+            ClientError, check=lambda error: error.code == "invalid_argument"
+        ):
+            await call("auth.send_verification_email", {})
+        assert len(peer.received) == count
+
+
+async def test_successful_signin_keeps_session_and_filters_overflow(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    signups = 0
+
+    async def handler(received: Received, writer: asyncio.StreamWriter) -> None:
+        nonlocal signups
+        if received.path == "/auth.signup":
+            signups += 1
+            await respond(
+                writer, json_bytes({"accepted": True, "attempt": f"signup-{signups}"})
+            )
+        elif received.path == "/auth.signin":
+            await respond(writer, json_bytes(asdict(credentials())))
+        else:
+            await respond(writer, received.body)
+
+    async with Peer(handler) as peer:
+        async with AsyncHttpTransport(
+            peer.origin, persist={"dir": str(tmp_path)}
+        ) as transport:
+            store = transport._device_store(
+                app="example", project="example", environment="test"
+            )
+            client = transport.with_session(store)
+            binding = SignupBinding()
+            for email in ("a", "a", "b", "c"):
+                await binding.invoke_async(
+                    client,
+                    "auth.signup",
+                    {"email": f"{email}@example.invalid"},
+                    read_record,
+                )
+
+            def unavailable(*_args: object) -> None:
+                raise _storage_error("resource_exhausted")
+
+            monkeypatch.setattr(store, "_write", unavailable)
+            signed_in = await binding.invoke_async(
+                client, "auth.signin", {"email": "a@example.invalid"}, read_record
+            )
+            assert signed_in["user_id"]
+            count = len(peer.received)
+            with pytest.raises(
+                ClientError, check=lambda error: error.code == "invalid_argument"
+            ):
+                await binding.invoke_async(
+                    client, "auth.send_verification_email", {}, read_record
+                )
+            assert len(peer.received) == count
+            monkeypatch.undo()
+            recovered = await store._async_call(store._snapshot)
+            assert len(cast(dict[str, object], recovered["attempts"])) == 1
+            async with AsyncHttpTransport(
+                peer.origin, persist={"dir": str(tmp_path)}
+            ) as reopened:
+                disk = reopened._device_store(
+                    app="example", project="example", environment="test"
+                )
+                with pytest.raises(
+                    ClientError, check=lambda error: error.code == "invalid_argument"
+                ):
+                    await binding.invoke_async(
+                        reopened.with_session(disk),
+                        "auth.send_verification_email",
+                        {},
+                        read_record,
+                    )
+            assert len(peer.received) == count
 
 
 @pytest.mark.parametrize(
