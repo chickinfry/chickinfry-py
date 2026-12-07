@@ -146,7 +146,7 @@
     },
     {
       "path": "src/chickinfry/signup.py",
-      "sha256": "b8fe15111351ce61a808dfcfcf4faeadf4c3390f8da403183a4ee6f00291eb65"
+      "sha256": "a4b7c952103639a7b7d49a7dc2073b6127a63014520316ba9b94dca028cfa6c1"
     },
     {
       "path": "src/chickinfry/wire.py",

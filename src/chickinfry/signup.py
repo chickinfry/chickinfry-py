@@ -1,7 +1,7 @@
 from collections.abc import Callable, Mapping
 from datetime import datetime, timezone
 from threading import Lock
-from typing import TYPE_CHECKING, TypeVar, cast
+from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from ._device import _DeviceStore, _signup_response, _signup_selection, _time
 from .errors import ClientError
@@ -29,6 +29,14 @@ def _signup_transport(
 ) -> _Transport:
     # SDKs generated before app scoping supplied only a project and a package path.
     return transport
+
+
+def _sender(transport: object, operation: str) -> Callable[..., Any]:
+    # Every bound operation except logout is public: an empty session store must send it.
+    invoke = getattr(transport, "invoke")
+    if operation == "auth.logout":
+        return cast(Callable[..., Any], invoke)
+    return cast(Callable[..., Any], getattr(transport, "invoke_public", invoke))
 
 
 def _attempts(state: Mapping[str, object]) -> dict[str, dict[str, object]]:
@@ -245,11 +253,7 @@ class SignupBinding:
                 and "email" in request
             ):
                 raise ClientError("invalid_argument")
-            send = (
-                transport.invoke
-                if operation == "auth.logout"
-                else getattr(transport, "invoke_public", transport.invoke)
-            )
+            send = _sender(transport, operation)
             selection = (
                 (store, cast(int, state["auth_generation"]))
                 if operation in _TARGET_OPERATIONS
@@ -272,7 +276,7 @@ class SignupBinding:
             return result
         prepared, email, signup = self._prepare(operation, payload)
         try:
-            response = transport.invoke(operation, prepared)
+            response = _sender(transport, operation)(operation, prepared)
             output = decode(response)
             self._accept(operation, response, email, signup)
             return output
@@ -299,11 +303,7 @@ class SignupBinding:
                 and "email" in request
             ):
                 raise ClientError("invalid_argument")
-            send = (
-                transport.invoke
-                if operation == "auth.logout"
-                else getattr(transport, "invoke_public", transport.invoke)
-            )
+            send = _sender(transport, operation)
             selection = (
                 (store, cast(int, state["auth_generation"]))
                 if operation in _TARGET_OPERATIONS
@@ -328,7 +328,7 @@ class SignupBinding:
             return result
         prepared, email, signup = self._prepare(operation, payload)
         try:
-            response = await transport.invoke(operation, prepared)
+            response = await _sender(transport, operation)(operation, prepared)
             output = decode(response)
             self._accept(operation, response, email, signup)
             return output

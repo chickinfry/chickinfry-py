@@ -11,6 +11,7 @@ from chickinfry import (
     AsyncHttpTransport,
     ClientError,
     HttpTransport,
+    MemoryStore,
     OperationError,
     SignupBinding,
 )
@@ -276,6 +277,31 @@ async def test_accepted_signup_supplies_the_last_attempt(
         json.loads(getattr(invoke, "requests")[-1].body)
         == {**payload, "attempt": "signup-2"}
     )
+
+
+@pytest.mark.parametrize("mode", ["sync", "async"])
+async def test_empty_session_store_sends_public_signup_calls(mode: str) -> None:
+    async def handler(received: Received, writer: asyncio.StreamWriter) -> None:
+        await respond(writer, json_bytes({"accepted": True, "attempt": "signup-1"}))
+
+    payload = {"email": "a@example.invalid", "password": "unused"}
+    async with Peer(handler) as peer:
+        store = MemoryStore(peer.origin)
+        if mode == "sync":
+            with HttpTransport(peer.origin, persist=False) as base:
+                await asyncio.to_thread(
+                    SignupBinding().invoke,
+                    base.with_session(store),
+                    "auth.signup",
+                    payload,
+                    read_record,
+                )
+        else:
+            async with AsyncHttpTransport(peer.origin, persist=False) as async_base:
+                await SignupBinding().invoke_async(
+                    async_base.with_session(store), "auth.signup", payload, read_record
+                )
+        assert [request.path for request in peer.received] == ["/auth.signup"]
 
 
 async def test_pending_signin_keeps_the_public_server_error(
