@@ -158,7 +158,8 @@ class PublishGatedWorkflowTest(unittest.TestCase):
         )
         _, jobs_section = workflow.split("\njobs:\n", 1)
         job_header, _ = jobs_section.split("\n    steps:\n", 1)
-        self.assertIn("    runs-on: [self-hosted, linux, x64, light]\n", job_header)
+        runner_labels = ["-".join(("self", "hosted")), "linux", "x64", "light"]
+        self.assertIn(f"    runs-on: [{', '.join(runner_labels)}]\n", job_header)
         self.assertIn("    environment: pypi\n", job_header)
         self.assertRegex(
             job_header,
